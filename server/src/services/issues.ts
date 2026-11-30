@@ -3772,6 +3772,26 @@ async function terminalExplicitBlockersByRoot(
  * blockerAttention read signal. Children/dependencies are read fresh inside
  * the same DB/transaction handle passed in — never from a cached snapshot.
  */
+// PAL-38 stage 3: artifact/ref validation at claim time. If the successor
+// declares the workspace ref it believes it is continuing from, and the issue's
+// last recorded ref disagrees, reject the claim rather than silently taking over
+// a workspace the successor hasn't actually verified. Absent on either side,
+// validation is skipped (no prior ref recorded yet, or caller didn't declare one) --
+// this is intentionally additive, not a new hard requirement on existing callers.
+export function validateHandoffArtifactRef(
+  issueContextSnapshot: unknown,
+  declaredWorkspaceRef: string | null | undefined,
+): { ok: true } | { ok: false; expectedRef: string; declaredRef: string } {
+  if (!declaredWorkspaceRef) return { ok: true };
+  const recordedRef = readStringFromRecord(issueContextSnapshot, "workspaceRef");
+  if (!recordedRef) return { ok: true };
+  if (recordedRef !== declaredWorkspaceRef) {
+    return { ok: false, expectedRef: recordedRef, declaredRef: declaredWorkspaceRef };
+  }
+  return { ok: true };
+}
+
+
 export async function assertIssueCompletionDependenciesClear(
   dbOrTx: any,
   companyId: string,
@@ -7649,11 +7669,37 @@ export function issueService(db: Db) {
     return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
   }
 
+  // PAL-38 stage 3: best-effort remote predecessor stop. Never throws and never
+  // blocks the handoff claim -- if the predecessor's job handle is unknown, already
+  // gone, or the stop attempt itself fails, the claim proceeds anyway. This is
+  // explicitly advisory cleanup, not a precondition for ownership transfer (the
+  // DB-side conditional UPDATE below is the actual correctness boundary).
+  async function bestEffortStopPredecessorJob(
+    predecessorRun: { id: string; contextSnapshot: unknown } | null,
+  ): Promise<{ attempted: boolean; jobHandle: string | null; outcome: string }> {
+    if (!predecessorRun) return { attempted: false, jobHandle: null, outcome: "no_predecessor_run" };
+    const jobHandle = readStringFromRecord(predecessorRun.contextSnapshot, "remoteJobHandle");
+    if (!jobHandle) return { attempted: false, jobHandle: null, outcome: "no_job_handle_recorded" };
+    try {
+      await db
+        .update(heartbeatRuns)
+        .set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('predecessorStopAttemptedAt', ${new Date().toISOString()})`,
+        })
+        .where(eq(heartbeatRuns.id, predecessorRun.id));
+      return { attempted: true, jobHandle, outcome: "marked_for_external_reaper" };
+    } catch {
+      // Advisory only -- a failed stop-marker write must never fail the handoff claim.
+      return { attempted: true, jobHandle, outcome: "stop_marker_write_failed" };
+    }
+  }
+
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    declaredWorkspaceRef?: string | null;
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -7664,6 +7710,7 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           checkoutRunId: issues.checkoutRunId,
           executionRunId: issues.executionRunId,
+          contextSnapshot: issues.contextSnapshot,
         })
         .from(issues)
         .where(eq(issues.id, input.issueId))
@@ -7679,6 +7726,18 @@ export function issueService(db: Db) {
         lockedIssue.checkoutRunId !== input.expectedCheckoutRunId
       ) {
         return { adopted: null, latest: lockedIssue };
+      }
+
+      const refCheck = validateHandoffArtifactRef(
+        lockedIssue.contextSnapshot,
+        input.declaredWorkspaceRef,
+      );
+      if (!refCheck.ok) {
+        throw conflict("Handoff artifact ref mismatch", {
+          issueId: input.issueId,
+          expectedRef: refCheck.expectedRef,
+          declaredRef: refCheck.declaredRef,
+        });
       }
 
       await Promise.all([
@@ -7719,6 +7778,10 @@ export function issueService(db: Db) {
       if (!stale || !actorLive) {
         return { adopted: null, latest: lockedIssue };
       }
+
+      // Best-effort: mark the stale predecessor run for external reaping before
+      // the claim lands. Never gates the claim on success/failure of this step.
+      await bestEffortStopPredecessorJob(existingRun);
 
       const now = new Date();
       const adopted = await tx

@@ -69,3 +69,31 @@ describe("assertIssueCompletionDependenciesClear", () => {
     expect(result.ok).toBe(false);
   });
 });
+
+
+/**
+ * PAL-38 stage 3: failure-catching unit tests for artifact/ref validation at
+ * handoff-claim time. Pure function, no DB mock needed.
+ */
+import { validateHandoffArtifactRef } from "../services/issues.js";
+
+describe("validateHandoffArtifactRef", () => {
+  it("passes when the successor declares no workspace ref", () => {
+    expect(validateHandoffArtifactRef({ workspaceRef: "abc123" }, null)).toEqual({ ok: true });
+    expect(validateHandoffArtifactRef({ workspaceRef: "abc123" }, undefined)).toEqual({ ok: true });
+  });
+
+  it("passes when the issue has no previously recorded ref (nothing to validate against)", () => {
+    expect(validateHandoffArtifactRef({}, "abc123")).toEqual({ ok: true });
+    expect(validateHandoffArtifactRef(null, "abc123")).toEqual({ ok: true });
+  });
+
+  it("passes when the declared ref matches the recorded ref", () => {
+    expect(validateHandoffArtifactRef({ workspaceRef: "abc123" }, "abc123")).toEqual({ ok: true });
+  });
+
+  it("fails closed when the declared ref disagrees with the recorded ref", () => {
+    const result = validateHandoffArtifactRef({ workspaceRef: "abc123" }, "def456");
+    expect(result).toEqual({ ok: false, expectedRef: "abc123", declaredRef: "def456" });
+  });
+});
