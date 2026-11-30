@@ -305,6 +305,8 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
+  assertIssueCompletionDependenciesClear,
+  wouldCreateDependencyCycle,
 } from "../services/issues.js";
 import {
   authorizationDeniedDetails,
@@ -14620,13 +14622,19 @@ export function issueRoutes(
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides
         ? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      // PAL-38 stage 2 item 1: an issue transitioning into "done" must always
+      // go through the transactional path so the completion guard below runs
+      // under the same row lock as the write, never as a separate racy check.
+      const completionGuardRequired =
+        existing.status !== "done" && updateFields.status === "done";
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         commentWithAdapterOverrides ||
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        completionGuardRequired;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -14635,6 +14643,29 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            if (completionGuardRequired) {
+              const lockedForCompletion = await svc.getByIdForUpdate(id, tx);
+              if (!lockedForCompletion) return null;
+              const completionCheck = await assertIssueCompletionDependenciesClear(
+                tx,
+                lockedForCompletion.companyId,
+                lockedForCompletion.id,
+              );
+              if (!completionCheck.ok) {
+                throw conflict(
+                  completionCheck.reason === "nonterminal_children"
+                    ? "Cannot mark this issue done while it has non-terminal child issues"
+                    : "Cannot mark this issue done while it has unresolved blocking dependencies",
+                  {
+                    code:
+                      completionCheck.reason === "nonterminal_children"
+                        ? "completion_blocked_by_children"
+                        : "completion_blocked_by_dependencies",
+                    blockingIssueIds: completionCheck.blockingIssueIds,
+                  },
+                );
+              }
+            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (commentAttachmentIds?.length || commentWithAdapterOverrides) {

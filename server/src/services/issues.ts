@@ -3745,6 +3745,122 @@ async function terminalExplicitBlockersByRoot(
   return terminalByRoot;
 }
 
+
+/**
+ * PAL-38 stage 2 item 1: server-side parent/issue completion guard.
+ *
+ * Atomically (caller must hold a row lock on `issueId` via getByIdForUpdate
+ * inside the same transaction) checks that an issue may transition to
+ * "done": no required child issue may be nonterminal, failed, or cancelled,
+ * and no blocking dependency (issue_relations type="blocks") may be
+ * nonterminal. This is a hard write-path gate, not a client-trusted
+ * blockerAttention read signal. Children/dependencies are read fresh inside
+ * the same DB/transaction handle passed in — never from a cached snapshot.
+ */
+export async function assertIssueCompletionDependenciesClear(
+  dbOrTx: any,
+  companyId: string,
+  issueId: string,
+): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "nonterminal_children" | "unresolved_blockers";
+      blockingIssueIds: string[];
+    }
+> {
+  const nonTerminalChildren = await dbOrTx
+    .select({ id: issues.id, status: issues.status })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        eq(issues.parentId, issueId),
+        notInArray(issues.status, ["done", "cancelled"]),
+      ),
+    );
+  if (nonTerminalChildren.length > 0) {
+    return {
+      ok: false,
+      reason: "nonterminal_children",
+      blockingIssueIds: nonTerminalChildren.map((row: { id: string }) => row.id),
+    };
+  }
+
+  const blockerEdges = await dbOrTx
+    .select({ blockerIssueId: issueRelations.issueId, blockerStatus: issues.status })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issues.id, issueRelations.issueId))
+    .where(
+      and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.relatedIssueId, issueId),
+        eq(issueRelations.type, "blocks"),
+      ),
+    );
+  const unresolvedBlockers = blockerEdges.filter(
+    (row: { blockerStatus: string }) => row.blockerStatus !== "done",
+  );
+  if (unresolvedBlockers.length > 0) {
+    return {
+      ok: false,
+      reason: "unresolved_blockers",
+      blockingIssueIds: unresolvedBlockers.map(
+        (row: { blockerIssueId: string }) => row.blockerIssueId,
+      ),
+    };
+  }
+
+  return { ok: true };
+}
+
+/**
+ * PAL-38 stage 2 item 3: dependency-cycle rejection at write time. Returns
+ * true if adding an edge issueId -> relatedIssueId (issueId blocks
+ * relatedIssueId) would create a cycle in the existing blocks-graph for this
+ * company, checked by walking forward from relatedIssueId to see if it can
+ * already reach issueId. Bounded traversal (shares the existing
+ * BLOCKER_ATTENTION_MAX_NODES/BLOCKER_ATTENTION_MAX_DEPTH limits) to avoid
+ * unbounded recursion on a pathological graph.
+ */
+export async function wouldCreateDependencyCycle(
+  dbOrTx: any,
+  companyId: string,
+  issueId: string,
+  relatedIssueId: string,
+): Promise<boolean> {
+  if (issueId === relatedIssueId) return true;
+  const visited = new Set<string>([relatedIssueId]);
+  let frontier = [relatedIssueId];
+  for (
+    let depth = 0;
+    frontier.length > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH;
+    depth += 1
+  ) {
+    if (visited.size > BLOCKER_ATTENTION_MAX_NODES) break;
+    const rows = await dbOrTx
+      .select({ nextId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(
+        and(
+          eq(issueRelations.companyId, companyId),
+          eq(issueRelations.type, "blocks"),
+          inArray(issueRelations.issueId, frontier),
+        ),
+      );
+    const nextFrontier: string[] = [];
+    for (const row of rows as Array<{ nextId: string }>) {
+      if (row.nextId === issueId) return true;
+      if (!visited.has(row.nextId)) {
+        visited.add(row.nextId);
+        nextFrontier.push(row.nextId);
+      }
+    }
+    frontier = nextFrontier;
+  }
+  return false;
+}
+
 async function listIssueBlockerAttentionMap(
   dbOrTx: any,
   companyId: string,
