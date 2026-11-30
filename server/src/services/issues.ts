@@ -13035,13 +13035,18 @@ export function issueService(db: Db) {
       agentId: string,
       expectedStatuses: string[],
       checkoutRunId: string | null,
-      // PAL-38 stage 3: optional caller-declared workspace ref, threaded through
-      // to adoptStaleCheckoutRun's claim-time validation (see
-      // validateHandoffArtifactRef). Optional and additive -- existing callers
-      // that omit it get unchanged (no-op) behaviour.
-      declaredWorkspaceRef?: string | null,
-      options: { blockedState?: { lastStatusDecisionId: string; statusVersion: number } } = {},
+      // PAL-38 stage 3: declaredWorkspaceRef now lives in the shared options bag
+      // (threaded through to adoptStaleCheckoutRun's claim-time validation, see
+      // validateHandoffArtifactRef), consolidated with master's blockedState
+      // option so there is a single trailing options parameter, not two
+      // independently-ordered optional params that real callers (e.g.
+      // heartbeat.ts's positional 5th-arg options object) can collide on.
+      options: {
+        blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        declaredWorkspaceRef?: string | null;
+      } = {},
     ) => {
+      const declaredWorkspaceRef = options.declaredWorkspaceRef;
       const issueCompany = await db
         .select({ companyId: issues.companyId })
         .from(issues)

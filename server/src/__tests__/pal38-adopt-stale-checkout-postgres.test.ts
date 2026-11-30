@@ -114,7 +114,7 @@ describe.skipIf(!support.supported)(
 
       let thrown: any = null;
       try {
-        await svc.checkout(issue.id, agent.id, ["in_progress"], successorRunId, "git:refs/heads/wrong-branch");
+        await svc.checkout(issue.id, agent.id, ["in_progress"], successorRunId, { declaredWorkspaceRef: "git:refs/heads/wrong-branch" });
       } catch (err) {
         thrown = err;
       }
@@ -145,7 +145,7 @@ describe.skipIf(!support.supported)(
         agent.id,
         ["in_progress"],
         successorRunId,
-        "git:refs/heads/predecessor-branch",
+        { declaredWorkspaceRef: "git:refs/heads/predecessor-branch" },
       );
       expect(result).toBeTruthy();
       const [updated] = await db.select().from(issues).where(eq(issues.id, issue.id));
