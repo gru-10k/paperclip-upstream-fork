@@ -306,7 +306,6 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
   assertIssueCompletionDependenciesClear,
-  wouldCreateDependencyCycle,
 } from "../services/issues.js";
 import {
   authorizationDeniedDetails,

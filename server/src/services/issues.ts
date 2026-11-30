@@ -3814,53 +3814,6 @@ export async function assertIssueCompletionDependenciesClear(
   return { ok: true };
 }
 
-/**
- * PAL-38 stage 2 item 3: dependency-cycle rejection at write time. Returns
- * true if adding an edge issueId -> relatedIssueId (issueId blocks
- * relatedIssueId) would create a cycle in the existing blocks-graph for this
- * company, checked by walking forward from relatedIssueId to see if it can
- * already reach issueId. Bounded traversal (shares the existing
- * BLOCKER_ATTENTION_MAX_NODES/BLOCKER_ATTENTION_MAX_DEPTH limits) to avoid
- * unbounded recursion on a pathological graph.
- */
-export async function wouldCreateDependencyCycle(
-  dbOrTx: any,
-  companyId: string,
-  issueId: string,
-  relatedIssueId: string,
-): Promise<boolean> {
-  if (issueId === relatedIssueId) return true;
-  const visited = new Set<string>([relatedIssueId]);
-  let frontier = [relatedIssueId];
-  for (
-    let depth = 0;
-    frontier.length > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH;
-    depth += 1
-  ) {
-    if (visited.size > BLOCKER_ATTENTION_MAX_NODES) break;
-    const rows = await dbOrTx
-      .select({ nextId: issueRelations.relatedIssueId })
-      .from(issueRelations)
-      .where(
-        and(
-          eq(issueRelations.companyId, companyId),
-          eq(issueRelations.type, "blocks"),
-          inArray(issueRelations.issueId, frontier),
-        ),
-      );
-    const nextFrontier: string[] = [];
-    for (const row of rows as Array<{ nextId: string }>) {
-      if (row.nextId === issueId) return true;
-      if (!visited.has(row.nextId)) {
-        visited.add(row.nextId);
-        nextFrontier.push(row.nextId);
-      }
-    }
-    frontier = nextFrontier;
-  }
-  return false;
-}
-
 async function listIssueBlockerAttentionMap(
   dbOrTx: any,
   companyId: string,

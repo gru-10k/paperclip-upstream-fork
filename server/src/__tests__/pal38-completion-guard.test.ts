@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  assertIssueCompletionDependenciesClear,
-  wouldCreateDependencyCycle,
-} from "../services/issues.js";
+import { assertIssueCompletionDependenciesClear } from "../services/issues.js";
 
 /**
- * PAL-38 stage 2 item 1 + item 3: failure-catching unit tests for the
- * server-side completion guard and dependency-cycle rejection. Mocks the
- * drizzle query surface used by each function; no real DB required.
+ * PAL-38 stage 2 item 1: failure-catching unit tests for the server-side
+ * completion guard. Mocks the drizzle query surface used by the function;
+ * no real DB required.
+ *
+ * Note: dependency-cycle rejection (originally planned as a new
+ * wouldCreateDependencyCycle primitive here) was found, on re-audit of the
+ * live upstream source, to already exist and be correctly implemented as
+ * assertNoBlockingCycles()/syncBlockedByIssueIds() with real row-level
+ * locking (SELECT ... FOR UPDATE) in this same file. That duplicate,
+ * inferior (non-locked) primitive was removed rather than shipped.
  */
 
 function mockDb(responses: unknown[][]) {
@@ -63,32 +67,5 @@ describe("assertIssueCompletionDependenciesClear", () => {
     ]);
     const result = await assertIssueCompletionDependenciesClear(db, "company-1", "issue-1");
     expect(result.ok).toBe(false);
-  });
-});
-
-describe("wouldCreateDependencyCycle", () => {
-  it("rejects a direct self-edge", async () => {
-    const db = mockDb([]);
-    // issueId === relatedIssueId is rejected before any query.
-    const result = await wouldCreateDependencyCycle(db, "company-1", "issue-A", "issue-A");
-    expect(result).toBe(true);
-  });
-
-  it("detects a cycle: proposed edge A-blocks-B, but B already (transitively) blocks A", async () => {
-    // Proposed: issueId="issue-A" blocks relatedIssueId="issue-B".
-    // Walk forward from issue-B: issue-B already blocks issue-C (hop 1),
-    // and issue-C already blocks issue-A (hop 2) -> cycle detected.
-    const db = mockDb([
-      [{ nextId: "issue-C" }],
-      [{ nextId: "issue-A" }],
-    ]);
-    const result = await wouldCreateDependencyCycle(db, "company-1", "issue-A", "issue-B");
-    expect(result).toBe(true);
-  });
-
-  it("allows a non-cyclic edge when the forward walk never reaches issueId", async () => {
-    const db = mockDb([[{ nextId: "issue-C" }], []]);
-    const result = await wouldCreateDependencyCycle(db, "company-1", "issue-A", "issue-B");
-    expect(result).toBe(false);
   });
 });
