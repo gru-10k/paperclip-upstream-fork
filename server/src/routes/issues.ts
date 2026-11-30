@@ -1,4 +1,5 @@
 import { taskInterruptionPresentation, taskInterruptionPresentations } from "../services/task-interruption-presentation.js";
+import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
@@ -5709,6 +5710,29 @@ export function issueRoutes(
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
+    // PAL-38 stage 4: cancellation propagation. assertCheckoutOwner only
+    // checks lock ownership (checkoutRunId match / staleness), never whether
+    // the caller's *own* run has already been cancelled (e.g. via Stop).
+    // Without this, a cancelled run could keep mutating the issue it still
+    // nominally "owns" until some other reconciliation pass noticed. This is
+    // a best-effort read here (not inside the eventual write's own
+    // transaction), matching how assertAgentRunWriteAllowed is documented to
+    // serialize with Stop only when the caller supplies its write tx -- this
+    // call site doesn't have one yet, so it narrows the window rather than
+    // fully closing it, but it rejects the common case immediately instead
+    // of relying on some other path to eventually notice.
+    const [actorRunForCancellationCheck] = await db
+      .select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId));
+    if (agentRunWritesRevoked(actorRunForCancellationCheck)) {
+      res.status(403).json({
+        error: "This run was cancelled",
+        code: "agent_run_cancelled",
+        details: { issueId: issue.id, runId },
+      });
+      return false;
+    }
     const ownership = await svc.assertCheckoutOwner(
       issue.id,
       actorAgentId,
