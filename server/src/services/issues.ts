@@ -11916,6 +11916,11 @@ export function issueService(db: Db) {
       agentId: string,
       expectedStatuses: string[],
       checkoutRunId: string | null,
+      // PAL-38 stage 3: optional caller-declared workspace ref, threaded through
+      // to adoptStaleCheckoutRun's claim-time validation (see
+      // validateHandoffArtifactRef). Optional and additive -- existing callers
+      // that omit it get unchanged (no-op) behaviour.
+      declaredWorkspaceRef?: string | null,
     ) => {
       const issueCompany = await db
         .select({ companyId: issues.companyId })
@@ -12080,6 +12085,10 @@ export function issueService(db: Db) {
           actorAgentId: agentId,
           actorRunId: checkoutRunId,
           expectedCheckoutRunId: current.checkoutRunId,
+          // PAL-38 stage 3: now actually wired -- previously this parameter
+          // was always omitted at every real call site, so ref validation was
+          // unconditionally a no-op in production traffic.
+          declaredWorkspaceRef,
         });
         if (staleAdoption.adopted) {
           const row = await db

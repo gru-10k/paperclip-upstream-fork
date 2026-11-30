@@ -16123,6 +16123,8 @@ export function issueRoutes(
                 req.body.agentId,
                 req.body.expectedStatuses,
                 checkoutRunId,
+                // PAL-38 stage 3: now actually threaded from the request body.
+                req.body.workspaceRef ?? null,
               );
             })
           : await svc.checkout(
@@ -16130,6 +16132,7 @@ export function issueRoutes(
               req.body.agentId,
               req.body.expectedStatuses,
               checkoutRunId,
+              req.body.workspaceRef ?? null,
             );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
