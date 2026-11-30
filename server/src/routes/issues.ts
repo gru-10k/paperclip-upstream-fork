@@ -6107,12 +6107,14 @@ export function issueRoutes(
       });
       return false;
     }
-    const ownership = await svc.assertCheckoutOwner(
-      issue.id,
-      actorAgentId,
-      runId,
-      options.declaredWorkspaceRef,
-    );
+    const ownership = options.declaredWorkspaceRef
+      ? await svc.assertCheckoutOwner(
+          issue.id,
+          actorAgentId,
+          runId,
+          options.declaredWorkspaceRef,
+        )
+      : await svc.assertCheckoutOwner(issue.id, actorAgentId, runId);
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
       await logActivity(db, {

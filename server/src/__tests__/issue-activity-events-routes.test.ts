@@ -82,9 +82,13 @@ function registerModuleMocks() {
     instanceSettingsService: () => mockInstanceSettingsService,
   }));
 
-  vi.doMock("../services/issues.js", () => ({
-    issueService: () => mockIssueService,
-  }));
+  vi.doMock("../services/issues.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../services/issues.js")>();
+    return {
+      ...actual,
+      issueService: () => mockIssueService,
+    };
+  });
 
   vi.doMock("../services/routines.js", () => ({
     routineService: () => mockRoutineService,
@@ -624,11 +628,14 @@ describe("issue activity event routes", () => {
       createdAt: new Date("2026-05-01T00:00:00.000Z"),
     };
     const dbMock = {
-      transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback({}),
+      transaction: async (callback: (tx: typeof dbMock) => Promise<unknown>) => callback(dbMock),
       select: () => ({
         from: () => ({
           where: () => ({
             orderBy: async () => [handoffActivityRow],
+          }),
+          innerJoin: () => ({
+            where: async () => [],
           }),
         }),
       }),
