@@ -12180,6 +12180,7 @@ export function issueService(db: Db) {
       id: string,
       actorAgentId: string,
       actorRunId: string | null,
+      declaredWorkspaceRef?: string | null,
     ) => {
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
@@ -12271,6 +12272,7 @@ export function issueService(db: Db) {
             actorAgentId,
             actorRunId,
             expectedCheckoutRunId: previousCheckoutRunId,
+            declaredWorkspaceRef,
           });
 
           if (staleAdoption.adopted) {

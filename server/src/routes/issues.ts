@@ -5594,7 +5594,10 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: {
+      allowVisibleIssueWrite?: boolean;
+      declaredWorkspaceRef?: string | null;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -5710,6 +5713,7 @@ export function issueRoutes(
       issue.id,
       actorAgentId,
       runId,
+      options.declaredWorkspaceRef,
     );
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
