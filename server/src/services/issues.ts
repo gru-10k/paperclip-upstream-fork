@@ -247,6 +247,21 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE = 5;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
+/**
+ * PAL-38 stage 2 item 2: a true bounded *execution concurrency* admission cap,
+ * distinct from MAX_CHILD_ISSUES_CREATED_BY_HELPER above (which only caps
+ * backlog size at child-issue creation time). This caps how many of a parent
+ * issue's children may be simultaneously checked out/executing at once.
+ * Enforced atomically in routes/issues.ts's /issues/:id/checkout handler via
+ * a FOR UPDATE lock on the parent row held for the duration of the admission
+ * decision and the inner checkout call, so two concurrent sibling checkouts
+ * cannot both observe a stale under-cap count.
+ *
+ * This value is a conservative, explicitly UNVALIDATED default pending the
+ * real per-host CPU/RSS measurement that stage 4 of PAL-38 calls for. It is
+ * not derived from any measured capacity and must not be read as one.
+ */
+export const MAX_CONCURRENT_EXECUTING_CHILDREN = 3;
 const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
 // Non-human author sentinels that agents post under. These ARE eligible for

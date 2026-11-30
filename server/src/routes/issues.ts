@@ -46,7 +46,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import {
@@ -306,6 +306,7 @@ import {
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
   assertIssueCompletionDependenciesClear,
+  MAX_CONCURRENT_EXECUTING_CHILDREN,
 } from "../services/issues.js";
 import {
   authorizationDeniedDetails,
@@ -16084,12 +16085,52 @@ export function issueRoutes(
         finalIssueStatus: () => updated?.status,
       });
       try {
-        updated = await svc.checkout(
-          id,
-          req.body.agentId,
-          req.body.expectedStatuses,
-          checkoutRunId,
-        );
+        // PAL-38 stage 2 item 2: true bounded execution-concurrency admission,
+        // distinct from the existing backlog-size cap at child creation. Hold a
+        // row lock on the parent issue for the admission decision AND the
+        // checkout call below, so two concurrent sibling checkouts cannot both
+        // observe a stale under-cap count: the second blocks on the lock until
+        // the first has fully committed its checkout (or failed to claim the
+        // row), then re-counts against the now-current state.
+        updated = issue.parentId
+          ? await db.transaction(async (tx) => {
+              const parentId = issue.parentId as string;
+              await tx.execute(
+                sql`SELECT id FROM issues WHERE id = ${parentId} FOR UPDATE`,
+              );
+              const [{ executingSiblingCount }] = await tx
+                .select({ executingSiblingCount: sql<number>`count(*)::int` })
+                .from(issueRows)
+                .where(
+                  and(
+                    eq(issueRows.parentId, parentId),
+                    isNotNull(issueRows.executionRunId),
+                    ne(issueRows.id, id),
+                  ),
+                );
+              if (executingSiblingCount >= MAX_CONCURRENT_EXECUTING_CHILDREN) {
+                throw conflict(
+                  `Parent issue already has the maximum ${MAX_CONCURRENT_EXECUTING_CHILDREN} children executing concurrently`,
+                  {
+                    code: "execution_concurrency_admission_blocked",
+                    parentId,
+                    maxConcurrentExecutingChildren: MAX_CONCURRENT_EXECUTING_CHILDREN,
+                  },
+                );
+              }
+              return svc.checkout(
+                id,
+                req.body.agentId,
+                req.body.expectedStatuses,
+                checkoutRunId,
+              );
+            })
+          : await svc.checkout(
+              id,
+              req.body.agentId,
+              req.body.expectedStatuses,
+              checkoutRunId,
+            );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
           res.status(409).json({
