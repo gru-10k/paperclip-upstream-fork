@@ -70,16 +70,9 @@ const mockTx = vi.hoisted(() => ({
   select: (selection?: Record<string, unknown>) => mockDbSelect(selection),
   insert: mockTxInsert,
 }));
-const mockDbSelectOrderBy = vi.hoisted(() => vi.fn(async () => []));
+const mockDbSelectOrderBy = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []));
 const mockDbSelectWhere = vi.hoisted(() =>
-  vi.fn((): {
-    orderBy?: () => Promise<unknown[]>;
-    for?: () => Promise<Array<{ id: string }>>;
-    then: (
-      onFulfilled: (rows: unknown[]) => unknown,
-      onRejected?: (reason: unknown) => unknown,
-    ) => Promise<unknown>;
-  } => ({
+  vi.fn((..._args: unknown[]): any => ({
     orderBy: mockDbSelectOrderBy,
     for: async () => [{ id: "comment-1" }],
     then: (
@@ -89,20 +82,20 @@ const mockDbSelectWhere = vi.hoisted(() =>
   })),
 );
 const mockDbSelectFrom = vi.hoisted(() =>
-  vi.fn((_table: unknown): { where: (...args: never[]) => unknown; innerJoin: (...args: never[]) => unknown } => {
-    const self: { where: (...args: never[]) => unknown; innerJoin: (...args: never[]) => unknown } = {
+  vi.fn((_table: unknown): any => {
+    const self = {
       where: mockDbSelectWhere,
       // PAL-38 completion guard: the blockerEdges query chains
       // .from(issueRelations).innerJoin(issues, ...).where(...). This suite's
       // fixtures declare no real blocking dependencies, so resolve to the
       // same empty-array where-chain rather than crashing on a missing method.
-      innerJoin: () => self,
+      innerJoin: (): any => self,
     };
     return self;
   }),
 );
 const mockDbSelect = vi.hoisted(() =>
-  vi.fn(() => ({ from: mockDbSelectFrom })),
+  vi.fn((_selection?: Record<string, unknown>): any => ({ from: mockDbSelectFrom })),
 );
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
