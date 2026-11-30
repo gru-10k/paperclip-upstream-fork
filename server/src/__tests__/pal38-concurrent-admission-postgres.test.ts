@@ -113,9 +113,6 @@ describe.skipIf(!support.supported)(
       runId: string,
     ) {
       const svc = issueService(db);
-      await db.insert(heartbeatRuns).values({ id: runId, agentId, status: "running" }).catch(() => {
-        // companyId omitted deliberately above would fail; insert with companyId below instead.
-      });
       return db.transaction(async (tx) => {
         const [candidate] = await tx
           .select()

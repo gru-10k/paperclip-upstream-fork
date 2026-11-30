@@ -18,7 +18,25 @@ const mockAgentService = vi.hoisted(() => ({
 const mockTrackAgentTaskCompleted = vi.hoisted(() => vi.fn());
 const mockGetTelemetryClient = vi.hoisted(() => vi.fn());
 const mockDbSelectFrom = vi.hoisted(() => vi.fn());
-const mockDbSelect = vi.hoisted(() => vi.fn(() => ({ from: mockDbSelectFrom })));
+const mockDbSelect = vi.hoisted(() =>
+  vi.fn((selection: Record<string, unknown> = {}) => {
+    const keys = Object.keys(selection);
+    // PAL-38 completion guard: assertIssueCompletionDependenciesClear selects
+    // { id, status } for non-terminal children and { blockerIssueId,
+    // blockerStatus } for the blockerEdges join. None of this suite's
+    // fixtures declare real child issues or blockers, so these two shapes
+    // must resolve to an empty result rather than falling through to the
+    // generic table-keyed row below -- that row's status ("todo") would
+    // otherwise be misread as a blocking non-terminal child.
+    if (keys.length === 2 && keys.includes("id") && keys.includes("status")) {
+      return { from: () => ({ where: async () => [] }) };
+    }
+    if (keys.length === 2 && keys.includes("blockerIssueId") && keys.includes("blockerStatus")) {
+      return { from: () => ({ innerJoin: () => ({ where: async () => [] }) }) };
+    }
+    return { from: mockDbSelectFrom };
+  }),
+);
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
   transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect }) => Promise<unknown>) =>
@@ -160,7 +178,23 @@ describe("issue telemetry routes", () => {
       ...makeIssue("todo"),
       ...patch,
     }));
-    mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
+    mockDbSelect.mockImplementation((selection: Record<string, unknown> = {}) => {
+      // PAL-38 completion guard: assertIssueCompletionDependenciesClear selects
+      // { id, status } for non-terminal children and { blockerIssueId,
+      // blockerStatus } for the blockerEdges join. None of this suite's
+      // fixtures declare real child issues or blockers, so these two shapes
+      // must resolve to an empty result rather than falling through to the
+      // generic table-keyed row below -- that row's status ("todo") would
+      // otherwise be misread as a blocking non-terminal child.
+      const keys = Object.keys(selection);
+      if (keys.length === 2 && keys.includes("id") && keys.includes("status")) {
+        return { from: () => ({ where: async () => [] }) };
+      }
+      if (keys.length === 2 && keys.includes("blockerIssueId") && keys.includes("blockerStatus")) {
+        return { from: () => ({ innerJoin: () => ({ where: async () => [] }) }) };
+      }
+      return { from: mockDbSelectFrom };
+    });
     mockDbSelectFrom.mockImplementation((table: Parameters<typeof getTableName>[0]) => {
       const rows = getTableName(table) === "issues" ? [makeIssue("todo")]
         : getTableName(table) === "agents" ? [{ id: "agent-1", companyId: "company-1", permissions: null }]
