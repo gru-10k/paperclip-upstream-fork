@@ -7674,14 +7674,24 @@ export function issueService(db: Db) {
   // gone, or the stop attempt itself fails, the claim proceeds anyway. This is
   // explicitly advisory cleanup, not a precondition for ownership transfer (the
   // DB-side conditional UPDATE below is the actual correctness boundary).
+  // PAL-38 stage 3 CORRECTION (supervisor review caught this): the previous
+  // version of this function took an outer `db` connection and issued an UPDATE
+  // against a heartbeatRuns row that the caller's transaction (`tx`) already
+  // holds under SELECT ... FOR UPDATE. On a separate pooled connection that is a
+  // guaranteed self-block: the outer UPDATE waits for the row lock the enclosing
+  // transaction holds, while the enclosing transaction is itself awaiting this
+  // call before it can commit and release that lock. Fixed by requiring the
+  // caller's own `tx` handle, so the write participates in the same transaction
+  // and reuses the lock already held instead of contending for it.
   async function bestEffortStopPredecessorJob(
+    tx: { update: typeof db.update },
     predecessorRun: { id: string; contextSnapshot: unknown } | null,
   ): Promise<{ attempted: boolean; jobHandle: string | null; outcome: string }> {
     if (!predecessorRun) return { attempted: false, jobHandle: null, outcome: "no_predecessor_run" };
     const jobHandle = readStringFromRecord(predecessorRun.contextSnapshot, "remoteJobHandle");
     if (!jobHandle) return { attempted: false, jobHandle: null, outcome: "no_job_handle_recorded" };
     try {
-      await db
+      await tx
         .update(heartbeatRuns)
         .set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('predecessorStopAttemptedAt', ${new Date().toISOString()})`,
@@ -7710,7 +7720,6 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           checkoutRunId: issues.checkoutRunId,
           executionRunId: issues.executionRunId,
-          contextSnapshot: issues.contextSnapshot,
         })
         .from(issues)
         .where(eq(issues.id, input.issueId))
@@ -7726,18 +7735,6 @@ export function issueService(db: Db) {
         lockedIssue.checkoutRunId !== input.expectedCheckoutRunId
       ) {
         return { adopted: null, latest: lockedIssue };
-      }
-
-      const refCheck = validateHandoffArtifactRef(
-        lockedIssue.contextSnapshot,
-        input.declaredWorkspaceRef,
-      );
-      if (!refCheck.ok) {
-        throw conflict("Handoff artifact ref mismatch", {
-          issueId: input.issueId,
-          expectedRef: refCheck.expectedRef,
-          declaredRef: refCheck.declaredRef,
-        });
       }
 
       await Promise.all([
@@ -7760,6 +7757,28 @@ export function issueService(db: Db) {
           .where(eq(heartbeatRuns.id, input.actorRunId))
           .then((rows) => rows[0] ?? null),
       ]);
+
+      // PAL-38 stage 3 CORRECTION: the previous version validated against
+      // `issues.contextSnapshot`, a column that does not exist on the issues
+      // schema (confirmed by direct grep of packages/db/src/schema/issues.ts --
+      // this would have thrown at runtime the first time a real handoff claim
+      // exercised this path, since drizzle has no such column to reference).
+      // The workspace ref a predecessor actually recorded lives on its own
+      // heartbeatRuns row (`existingRun.contextSnapshot`, which genuinely
+      // exists on that schema), so validation now reads from there, after the
+      // predecessor run is fetched, not from the issue row.
+      const refCheck = validateHandoffArtifactRef(
+        existingRun?.contextSnapshot ?? null,
+        input.declaredWorkspaceRef,
+      );
+      if (!refCheck.ok) {
+        throw conflict("Handoff artifact ref mismatch", {
+          issueId: input.issueId,
+          expectedRef: refCheck.expectedRef,
+          declaredRef: refCheck.declaredRef,
+        });
+      }
+
       const stale =
         !existingRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(existingRun.status);
       if (isExplicitContinuationRetryClaim(lockedIssue, existingRun)) {
@@ -7780,8 +7799,14 @@ export function issueService(db: Db) {
       }
 
       // Best-effort: mark the stale predecessor run for external reaping before
-      // the claim lands. Never gates the claim on success/failure of this step.
-      await bestEffortStopPredecessorJob(existingRun);
+      // the claim lands. Uses this transaction's own `tx` handle now (fixed --
+      // see function doc above), so it cannot self-block against the row lock
+      // this same transaction already holds. Still never gates the claim on
+      // success/failure of the marker write itself: this is advisory cleanup
+      // for an external reaper, not a verified remote-stop acknowledgement --
+      // that is explicitly still out of scope (no remote process supervisor
+      // integration exists to call), and is not claimed as solved here.
+      await bestEffortStopPredecessorJob(tx, existingRun);
 
       const now = new Date();
       const adopted = await tx
