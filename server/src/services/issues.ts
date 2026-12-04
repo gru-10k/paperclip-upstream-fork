@@ -303,6 +303,21 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE = 5;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
+/**
+ * PAL-38 stage 2 item 2: a true bounded *execution concurrency* admission cap,
+ * distinct from MAX_CHILD_ISSUES_CREATED_BY_HELPER above (which only caps
+ * backlog size at child-issue creation time). This caps how many of a parent
+ * issue's children may be simultaneously checked out/executing at once.
+ * Enforced atomically in routes/issues.ts's /issues/:id/checkout handler via
+ * a FOR UPDATE lock on the parent row held for the duration of the admission
+ * decision and the inner checkout call, so two concurrent sibling checkouts
+ * cannot both observe a stale under-cap count.
+ *
+ * This value is a conservative, explicitly UNVALIDATED default pending the
+ * real per-host CPU/RSS measurement that stage 4 of PAL-38 calls for. It is
+ * not derived from any measured capacity and must not be read as one.
+ */
+export const MAX_CONCURRENT_EXECUTING_CHILDREN = 3;
 const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
 // Non-human author sentinels that agents post under. These ARE eligible for
@@ -3963,6 +3978,95 @@ async function terminalExplicitBlockersByRoot(
   }
 
   return terminalByRoot;
+}
+
+
+/**
+ * PAL-38 stage 2 item 1: server-side parent/issue completion guard.
+ *
+ * Atomically (caller must hold a row lock on `issueId` via getByIdForUpdate
+ * inside the same transaction) checks that an issue may transition to
+ * "done": no required child issue may be nonterminal, failed, or cancelled,
+ * and no blocking dependency (issue_relations type="blocks") may be
+ * nonterminal. This is a hard write-path gate, not a client-trusted
+ * blockerAttention read signal. Children/dependencies are read fresh inside
+ * the same DB/transaction handle passed in — never from a cached snapshot.
+ */
+// PAL-38 stage 3: artifact/ref validation at claim time. If the successor
+// declares the workspace ref it believes it is continuing from, and the issue's
+// last recorded ref disagrees, reject the claim rather than silently taking over
+// a workspace the successor hasn't actually verified. Absent on either side,
+// validation is skipped (no prior ref recorded yet, or caller didn't declare one) --
+// this is intentionally additive, not a new hard requirement on existing callers.
+export function validateHandoffArtifactRef(
+  issueContextSnapshot: unknown,
+  declaredWorkspaceRef: string | null | undefined,
+): { ok: true } | { ok: false; expectedRef: string; declaredRef: string } {
+  if (!declaredWorkspaceRef) return { ok: true };
+  const recordedRef = readStringFromRecord(issueContextSnapshot, "workspaceRef");
+  if (!recordedRef) return { ok: true };
+  if (recordedRef !== declaredWorkspaceRef) {
+    return { ok: false, expectedRef: recordedRef, declaredRef: declaredWorkspaceRef };
+  }
+  return { ok: true };
+}
+
+
+export async function assertIssueCompletionDependenciesClear(
+  dbOrTx: any,
+  companyId: string,
+  issueId: string,
+): Promise<
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "nonterminal_children" | "unresolved_blockers";
+      blockingIssueIds: string[];
+    }
+> {
+  const nonTerminalChildren = await dbOrTx
+    .select({ id: issues.id, status: issues.status })
+    .from(issues)
+    .where(
+      and(
+        eq(issues.companyId, companyId),
+        eq(issues.parentId, issueId),
+        notInArray(issues.status, ["done", "cancelled"]),
+      ),
+    );
+  if (nonTerminalChildren.length > 0) {
+    return {
+      ok: false,
+      reason: "nonterminal_children",
+      blockingIssueIds: nonTerminalChildren.map((row: { id: string }) => row.id),
+    };
+  }
+
+  const blockerEdges = await dbOrTx
+    .select({ blockerIssueId: issueRelations.issueId, blockerStatus: issues.status })
+    .from(issueRelations)
+    .innerJoin(issues, eq(issues.id, issueRelations.issueId))
+    .where(
+      and(
+        eq(issueRelations.companyId, companyId),
+        eq(issueRelations.relatedIssueId, issueId),
+        eq(issueRelations.type, "blocks"),
+      ),
+    );
+  const unresolvedBlockers = blockerEdges.filter(
+    (row: { blockerStatus: string }) => row.blockerStatus !== "done",
+  );
+  if (unresolvedBlockers.length > 0) {
+    return {
+      ok: false,
+      reason: "unresolved_blockers",
+      blockingIssueIds: unresolvedBlockers.map(
+        (row: { blockerIssueId: string }) => row.blockerIssueId,
+      ),
+    };
+  }
+
+  return { ok: true };
 }
 
 async function listIssueBlockerAttentionMap(dbOrTx: any, companyId: string, issueRows: IssueBlockerAttentionInputNode[]) {
@@ -8100,11 +8204,47 @@ export function issueService(db: Db) {
     return heartbeatRunIsTerminalOrMissing(dbOrTx, runId);
   }
 
+  // PAL-38 stage 3: best-effort remote predecessor stop. Never throws and never
+  // blocks the handoff claim -- if the predecessor's job handle is unknown, already
+  // gone, or the stop attempt itself fails, the claim proceeds anyway. This is
+  // explicitly advisory cleanup, not a precondition for ownership transfer (the
+  // DB-side conditional UPDATE below is the actual correctness boundary).
+  // PAL-38 stage 3 CORRECTION (supervisor review caught this): the previous
+  // version of this function took an outer `db` connection and issued an UPDATE
+  // against a heartbeatRuns row that the caller's transaction (`tx`) already
+  // holds under SELECT ... FOR UPDATE. On a separate pooled connection that is a
+  // guaranteed self-block: the outer UPDATE waits for the row lock the enclosing
+  // transaction holds, while the enclosing transaction is itself awaiting this
+  // call before it can commit and release that lock. Fixed by requiring the
+  // caller's own `tx` handle, so the write participates in the same transaction
+  // and reuses the lock already held instead of contending for it.
+  async function bestEffortStopPredecessorJob(
+    tx: { update: typeof db.update },
+    predecessorRun: { id: string; contextSnapshot: unknown } | null,
+  ): Promise<{ attempted: boolean; jobHandle: string | null; outcome: string }> {
+    if (!predecessorRun) return { attempted: false, jobHandle: null, outcome: "no_predecessor_run" };
+    const jobHandle = readStringFromRecord(predecessorRun.contextSnapshot, "remoteJobHandle");
+    if (!jobHandle) return { attempted: false, jobHandle: null, outcome: "no_job_handle_recorded" };
+    try {
+      await tx
+        .update(heartbeatRuns)
+        .set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('predecessorStopAttemptedAt', ${new Date().toISOString()})`,
+        })
+        .where(eq(heartbeatRuns.id, predecessorRun.id));
+      return { attempted: true, jobHandle, outcome: "marked_for_external_reaper" };
+    } catch {
+      // Advisory only -- a failed stop-marker write must never fail the handoff claim.
+      return { attempted: true, jobHandle, outcome: "stop_marker_write_failed" };
+    }
+  }
+
   async function adoptStaleCheckoutRun(input: {
     issueId: string;
     actorAgentId: string;
     actorRunId: string;
     expectedCheckoutRunId: string;
+    declaredWorkspaceRef?: string | null;
   }) {
     return db.transaction(async (tx) => {
       const lockedIssue = await tx
@@ -8152,6 +8292,28 @@ export function issueService(db: Db) {
           .where(eq(heartbeatRuns.id, input.actorRunId))
           .then((rows) => rows[0] ?? null),
       ]);
+
+      // PAL-38 stage 3 CORRECTION: the previous version validated against
+      // `issues.contextSnapshot`, a column that does not exist on the issues
+      // schema (confirmed by direct grep of packages/db/src/schema/issues.ts --
+      // this would have thrown at runtime the first time a real handoff claim
+      // exercised this path, since drizzle has no such column to reference).
+      // The workspace ref a predecessor actually recorded lives on its own
+      // heartbeatRuns row (`existingRun.contextSnapshot`, which genuinely
+      // exists on that schema), so validation now reads from there, after the
+      // predecessor run is fetched, not from the issue row.
+      const refCheck = validateHandoffArtifactRef(
+        existingRun?.contextSnapshot ?? null,
+        input.declaredWorkspaceRef,
+      );
+      if (!refCheck.ok) {
+        throw conflict("Handoff artifact ref mismatch", {
+          issueId: input.issueId,
+          expectedRef: refCheck.expectedRef,
+          declaredRef: refCheck.declaredRef,
+        });
+      }
+
       const stale =
         !existingRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(existingRun.status);
       if (isExplicitContinuationRetryClaim(lockedIssue, existingRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
@@ -8172,6 +8334,16 @@ export function issueService(db: Db) {
       if (!stale || !actorLive) {
         return { adopted: null, latest: lockedIssue };
       }
+
+      // Best-effort: mark the stale predecessor run for external reaping before
+      // the claim lands. Uses this transaction's own `tx` handle now (fixed --
+      // see function doc above), so it cannot self-block against the row lock
+      // this same transaction already holds. Still never gates the claim on
+      // success/failure of the marker write itself: this is advisory cleanup
+      // for an external reaper, not a verified remote-stop acknowledgement --
+      // that is explicitly still out of scope (no remote process supervisor
+      // integration exists to call), and is not claimed as solved here.
+      await bestEffortStopPredecessorJob(tx, existingRun);
 
       const now = new Date();
       await notifyStatusCardIssueChange(tx, lockedIssue.companyId);
@@ -12863,8 +13035,18 @@ export function issueService(db: Db) {
       agentId: string,
       expectedStatuses: string[],
       checkoutRunId: string | null,
-      options: { blockedState?: { lastStatusDecisionId: string; statusVersion: number } } = {},
+      // PAL-38 stage 3: declaredWorkspaceRef now lives in the shared options bag
+      // (threaded through to adoptStaleCheckoutRun's claim-time validation, see
+      // validateHandoffArtifactRef), consolidated with master's blockedState
+      // option so there is a single trailing options parameter, not two
+      // independently-ordered optional params that real callers (e.g.
+      // heartbeat.ts's positional 5th-arg options object) can collide on.
+      options: {
+        blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        declaredWorkspaceRef?: string | null;
+      } = {},
     ) => {
+      const declaredWorkspaceRef = options.declaredWorkspaceRef;
       const issueCompany = await db
         .select({ companyId: issues.companyId })
         .from(issues)
@@ -13054,6 +13236,10 @@ export function issueService(db: Db) {
           actorAgentId: agentId,
           actorRunId: checkoutRunId,
           expectedCheckoutRunId: current.checkoutRunId,
+          // PAL-38 stage 3: now actually wired -- previously this parameter
+          // was always omitted at every real call site, so ref validation was
+          // unconditionally a no-op in production traffic.
+          declaredWorkspaceRef,
         });
         if (staleAdoption.adopted) {
           const row = await db
@@ -13159,6 +13345,7 @@ export function issueService(db: Db) {
       id: string,
       actorAgentId: string,
       actorRunId: string | null,
+      declaredWorkspaceRef?: string | null,
     ) => {
       await clearExecutionRunIfTerminal(id);
       await clearCheckoutRunIfTerminal(id);
@@ -13250,6 +13437,7 @@ export function issueService(db: Db) {
             actorAgentId,
             actorRunId,
             expectedCheckoutRunId: previousCheckoutRunId,
+            declaredWorkspaceRef,
           });
 
           if (staleAdoption.adopted) {

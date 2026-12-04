@@ -132,11 +132,15 @@ async function createApp() {
   const query: Record<string, unknown> = {};
   query.innerJoin = vi.fn(() => query);
   query.where = vi.fn(() => whereResult);
-  const routeDb = {
+  type RouteDbMock = {
+    select: ReturnType<typeof vi.fn>;
+    transaction: (callback: (tx: RouteDbMock) => Promise<unknown>) => Promise<unknown>;
+  };
+  const routeDb: RouteDbMock = {
     select: vi.fn(() => ({
       from: vi.fn(() => query),
     })),
-    transaction: async (callback: (tx: Record<string, never>) => Promise<unknown>) => callback({}),
+    transaction: async (callback) => callback(routeDb),
   };
   const [{ issueRoutes }, { errorHandler }] = await Promise.all([
     vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),

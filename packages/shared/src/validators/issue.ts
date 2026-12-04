@@ -1060,6 +1060,11 @@ export type StalledReviewDecision = z.infer<typeof stalledReviewDecisionSchema>;
 export const checkoutIssueSchema = z.object({
   agentId: z.string().guid(),
   expectedStatuses: z.array(z.enum(ISSUE_STATUSES)).nonempty(),
+  // PAL-38 stage 3: optional caller-declared workspace ref, used to validate a
+  // stale-checkout handoff claim against what the predecessor actually recorded
+  // (see validateHandoffArtifactRef in server/src/services/issues.ts). Omitted
+  // by existing callers -- additive, backward compatible.
+  workspaceRef: z.string().trim().min(1).max(500).nullable().optional(),
 });
 
 export type CheckoutIssue = z.infer<typeof checkoutIssueSchema>;

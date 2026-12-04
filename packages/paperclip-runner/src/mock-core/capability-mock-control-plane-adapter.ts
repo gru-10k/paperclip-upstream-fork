@@ -1139,6 +1139,15 @@ export class CapabilityMockControlPlaneAdapter implements CapabilityMockControlP
       }
       case "finish_task": {
         requireText(command.summary, "completion summary");
+        // PAL-38: mirror the real completion guard (assertIssueCompletionDependenciesClear)
+        // -- the mock must deny finish_task while the task has an unresolved blocking
+        // dependency, same as production, so semantic-conformance comparison agrees.
+        if (this.#hasUnresolvedBlockers(task.id)) {
+          throw new CapabilityMockControlPlaneError(
+            "state_conflict",
+            "cannot finish a task while it has unresolved blocking dependencies",
+          );
+        }
         this.#transitionTask(run, task, "done", command.kind);
         task.completedAt = this.#now();
         const comment = this.#appendComment(task.id, run.actorId, command.summary);

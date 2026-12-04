@@ -14,6 +14,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
+import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
 import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
@@ -76,7 +77,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -350,6 +351,8 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
+  assertIssueCompletionDependenciesClear,
+  MAX_CONCURRENT_EXECUTING_CHILDREN,
 } from "../services/issues.js";
 import {
   loadParentChainWith,
@@ -5966,7 +5969,10 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: {
+      allowVisibleIssueWrite?: boolean;
+      declaredWorkspaceRef?: string | null;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6078,11 +6084,37 @@ export function issueRoutes(
     }
     const runId = requireAgentRunId(req, res);
     if (!runId) return false;
-    const ownership = await svc.assertCheckoutOwner(
-      issue.id,
-      actorAgentId,
-      runId,
-    );
+    // PAL-38 stage 4: cancellation propagation. assertCheckoutOwner only
+    // checks lock ownership (checkoutRunId match / staleness), never whether
+    // the caller's *own* run has already been cancelled (e.g. via Stop).
+    // Without this, a cancelled run could keep mutating the issue it still
+    // nominally "owns" until some other reconciliation pass noticed. This is
+    // a best-effort read here (not inside the eventual write's own
+    // transaction), matching how assertAgentRunWriteAllowed is documented to
+    // serialize with Stop only when the caller supplies its write tx -- this
+    // call site doesn't have one yet, so it narrows the window rather than
+    // fully closing it, but it rejects the common case immediately instead
+    // of relying on some other path to eventually notice.
+    const [actorRunForCancellationCheck] = await db
+      .select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId));
+    if (agentRunWritesRevoked(actorRunForCancellationCheck)) {
+      res.status(403).json({
+        error: "This run was cancelled",
+        code: "agent_run_cancelled",
+        details: { issueId: issue.id, runId },
+      });
+      return false;
+    }
+    const ownership = options.declaredWorkspaceRef
+      ? await svc.assertCheckoutOwner(
+          issue.id,
+          actorAgentId,
+          runId,
+          options.declaredWorkspaceRef,
+        )
+      : await svc.assertCheckoutOwner(issue.id, actorAgentId, runId);
     if (ownership.adoptedFromRunId) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -15990,6 +16022,11 @@ export function issueRoutes(
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || agentCommentUpdate
         ? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      // PAL-38 stage 2 item 1: an issue transitioning into "done" must always
+      // go through the transactional path so the completion guard below runs
+      // under the same row lock as the write, never as a separate racy check.
+      const completionGuardRequired =
+        existing.status !== "done" && updateFields.status === "done";
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -15997,7 +16034,8 @@ export function issueRoutes(
         Boolean(decision) ||
         shouldRelayStop ||
         persistReviewActivityTransactionally ||
-        reviewPolicySensitiveMutationRequested;
+        reviewPolicySensitiveMutationRequested ||
+        completionGuardRequired;
       try {
         if (shouldUseTransactionalIssueUpdate) {
           issue = await db.transaction(async (tx) => {
@@ -16016,6 +16054,29 @@ export function issueRoutes(
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
+            if (completionGuardRequired) {
+              const lockedForCompletion = await svc.getByIdForUpdate(id, tx);
+              if (!lockedForCompletion) return null;
+              const completionCheck = await assertIssueCompletionDependenciesClear(
+                tx,
+                lockedForCompletion.companyId,
+                lockedForCompletion.id,
+              );
+              if (!completionCheck.ok) {
+                throw conflict(
+                  completionCheck.reason === "nonterminal_children"
+                    ? "Cannot mark this issue done while it has non-terminal child issues"
+                    : "Cannot mark this issue done while it has unresolved blocking dependencies",
+                  {
+                    code:
+                      completionCheck.reason === "nonterminal_children"
+                        ? "completion_blocked_by_children"
+                        : "completion_blocked_by_dependencies",
+                    blockingIssueIds: completionCheck.blockingIssueIds,
+                  },
+                );
+              }
+            }
             const updated = await updateIssue(tx);
             if (!updated) return null;
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || agentCommentUpdate) {
@@ -17418,12 +17479,58 @@ export function issueRoutes(
         finalIssueStatus: () => updated?.status,
       });
       try {
-        updated = await svc.checkout(
-          id,
-          req.body.agentId,
-          req.body.expectedStatuses,
-          checkoutRunId,
-        );
+        // PAL-38 stage 2 item 2: true bounded execution-concurrency admission,
+        // distinct from the existing backlog-size cap at child creation. Hold a
+        // row lock on the parent issue for the admission decision AND the
+        // checkout call below, so two concurrent sibling checkouts cannot both
+        // observe a stale under-cap count: the second blocks on the lock until
+        // the first has fully committed its checkout (or failed to claim the
+        // row), then re-counts against the now-current state.
+        updated = issue.parentId
+          ? await db.transaction(async (tx) => {
+              const parentId = issue.parentId as string;
+              await tx.execute(
+                sql`SELECT id FROM issues WHERE id = ${parentId} FOR UPDATE`,
+              );
+              const [{ executingSiblingCount }] = await tx
+                .select({ executingSiblingCount: sql<number>`count(*)::int` })
+                .from(issueRows)
+                .where(
+                  and(
+                    eq(issueRows.parentId, parentId),
+                    isNotNull(issueRows.executionRunId),
+                    ne(issueRows.id, id),
+                  ),
+                );
+              if (executingSiblingCount >= MAX_CONCURRENT_EXECUTING_CHILDREN) {
+                throw conflict(
+                  `Parent issue already has the maximum ${MAX_CONCURRENT_EXECUTING_CHILDREN} children executing concurrently`,
+                  {
+                    code: "execution_concurrency_admission_blocked",
+                    parentId,
+                    maxConcurrentExecutingChildren: MAX_CONCURRENT_EXECUTING_CHILDREN,
+                  },
+                );
+              }
+              return svc.checkout(
+                id,
+                req.body.agentId,
+                req.body.expectedStatuses,
+                checkoutRunId,
+                // PAL-38 stage 3: now actually threaded from the request body,
+                // via the consolidated options bag (declaredWorkspaceRef lives
+                // alongside blockedState so positional callers like
+                // heartbeat.ts don't collide with this field).
+                { declaredWorkspaceRef: req.body.workspaceRef ?? null },
+              );
+            })
+          : await svc.checkout(
+              id,
+              req.body.agentId,
+              req.body.expectedStatuses,
+              checkoutRunId,
+              { declaredWorkspaceRef: req.body.workspaceRef ?? null },
+            );
       } catch (error) {
         if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
           res.status(409).json({

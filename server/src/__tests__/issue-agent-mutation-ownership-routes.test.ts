@@ -223,9 +223,13 @@ function registerRouteMocks() {
     documentService: () => mockDocumentService,
   }));
 
-  vi.doMock("../services/issues.js", () => ({
-    issueService: () => mockIssueService,
-  }));
+  vi.doMock("../services/issues.js", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../services/issues.js")>();
+    return {
+      ...actual,
+      issueService: () => mockIssueService,
+    };
+  });
 
   vi.doMock("../services/work-products.js", () => ({
     workProductService: () => mockWorkProductService,
@@ -393,6 +397,17 @@ function createRunContextDb(
     if (keys.includes("entityId")) return [];
     if (keys.includes("contextSnapshot")) return runRows;
     if (keys.includes("agentCompanyId")) return runRows;
+    // PAL-38 completion guard: assertIssueCompletionDependenciesClear selects
+    // { id, status } from issues scoped to parentId/status. None of these
+    // ownership-boundary fixtures declare real child issues, so this must
+    // not fall through to the generic agent-shaped default below -- that
+    // default's id happens to collide with a real agent id used elsewhere
+    // in this suite and was being misread as a blocking non-terminal child.
+    if (keys.length === 2 && keys.includes("id") && keys.includes("status")) return [];
+    // PAL-38 completion guard: the blockerEdges join query selects
+    // { blockerIssueId, blockerStatus }. Same reasoning as above -- these
+    // ownership-boundary fixtures have no real blocking dependencies.
+    if (keys.length === 2 && keys.includes("blockerIssueId") && keys.includes("blockerStatus")) return [];
     if (keys.length === 0) {
       const issue = await mockIssueService.getById(issueId);
       return issue ? [issue] : [];
@@ -3586,8 +3601,8 @@ describe("agent issue mutation checkout ownership", () => {
         };
         return query;
       };
-      return {
-        transaction: async (callback: (tx: Record<string, never>) => Promise<unknown>) => callback({}),
+      const createRunContextDbResult: { transaction: unknown; select: unknown } = {
+        transaction: async (callback: (tx: unknown) => Promise<unknown>) => callback(createRunContextDbResult),
         select: vi.fn((selection: Record<string, unknown> = {}) => ({
           from: vi.fn((table: Parameters<typeof getTableName>[0]) => {
             if ((getTableName(table) === "issues" && "conversationAgentId" in selection)
@@ -3598,6 +3613,7 @@ describe("agent issue mutation checkout ownership", () => {
           }),
         })),
       };
+      return createRunContextDbResult;
     }
 
     // The base boundary always denies a cross-agent issue:mutate; only the

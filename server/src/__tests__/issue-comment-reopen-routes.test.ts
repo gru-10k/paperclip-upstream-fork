@@ -67,19 +67,12 @@ const mockTxInsert = vi.hoisted(() =>
   vi.fn(() => ({ values: mockTxInsertValues })),
 );
 const mockTx = vi.hoisted(() => ({
-  select: () => mockDbSelect(),
+  select: (selection?: Record<string, unknown>) => mockDbSelect(selection),
   insert: mockTxInsert,
 }));
-const mockDbSelectOrderBy = vi.hoisted(() => vi.fn(async () => []));
+const mockDbSelectOrderBy = vi.hoisted(() => vi.fn(async (): Promise<unknown[]> => []));
 const mockDbSelectWhere = vi.hoisted(() =>
-  vi.fn((): {
-    orderBy?: () => Promise<unknown[]>;
-    for?: () => Promise<Array<{ id: string }>>;
-    then: (
-      onFulfilled: (rows: unknown[]) => unknown,
-      onRejected?: (reason: unknown) => unknown,
-    ) => Promise<unknown>;
-  } => ({
+  vi.fn((..._args: unknown[]): any => ({
     orderBy: mockDbSelectOrderBy,
     for: async () => [{ id: "comment-1" }],
     then: (
@@ -89,10 +82,20 @@ const mockDbSelectWhere = vi.hoisted(() =>
   })),
 );
 const mockDbSelectFrom = vi.hoisted(() =>
-  vi.fn((_table: unknown): { where: (...args: never[]) => unknown } => ({ where: mockDbSelectWhere })),
+  vi.fn((_table: unknown): any => {
+    const self = {
+      where: mockDbSelectWhere,
+      // PAL-38 completion guard: the blockerEdges query chains
+      // .from(issueRelations).innerJoin(issues, ...).where(...). This suite's
+      // fixtures declare no real blocking dependencies, so resolve to the
+      // same empty-array where-chain rather than crashing on a missing method.
+      innerJoin: (): any => self,
+    };
+    return self;
+  }),
 );
 const mockDbSelect = vi.hoisted(() =>
-  vi.fn(() => ({ from: mockDbSelectFrom })),
+  vi.fn((_selection?: Record<string, unknown>): any => ({ from: mockDbSelectFrom })),
 );
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
@@ -198,7 +201,8 @@ vi.mock("../services/instance-settings.js", () => ({
   instanceSettingsService: () => mockInstanceSettingsService,
 }));
 
-vi.mock("../services/issues.js", () => ({
+vi.mock("../services/issues.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/issues.js")>()),
   issueService: () => mockIssueService,
 }));
 
@@ -496,7 +500,16 @@ describe("issue comment reopen routes", () => {
       }) };
       return { where: mockDbSelectWhere };
     });
-    mockDbSelect.mockImplementation(() => ({ from: mockDbSelectFrom }));
+    mockDbSelect.mockImplementation((selection: Record<string, unknown> = {}) => {
+      const keys = Object.keys(selection);
+      if (keys.length === 2 && keys.includes("id") && keys.includes("status")) {
+        return { from: () => ({ where: async () => [] }) };
+      }
+      if (keys.length === 2 && keys.includes("blockerIssueId") && keys.includes("blockerStatus")) {
+        return { from: () => ({ innerJoin: () => ({ where: async () => [] }) }) };
+      }
+      return { from: mockDbSelectFrom };
+    });
     mockDb.transaction.mockImplementation(
       async (fn: (tx: typeof mockTx) => Promise<unknown>) => fn(mockTx),
     );

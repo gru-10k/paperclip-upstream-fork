@@ -174,7 +174,19 @@ async function loadAppModules() {
 }
 
 async function createApp(transaction: (callback: (tx: Record<string, never>) => Promise<unknown>) => Promise<unknown> =
-  async (callback) => callback({ select: () => ({ from: () => ({ where: () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] }) }) }) } as any)) {
+  async (callback) => {
+    // PAL-38 completion guard: the blockerEdges query chains
+    // .from(issueRelations).innerJoin(issues, ...).where(...). This suite's
+    // fixtures declare no real blocking dependencies, so innerJoin resolves
+    // to the same empty-array where-chain rather than crashing on a missing
+    // method.
+    const whereChain = () => Object.assign(Promise.resolve([]), { for: async () => [{ id: "comment-3" }] });
+    const fromChain: { where: () => unknown; innerJoin: () => { where: () => unknown } } = {
+      where: whereChain,
+      innerJoin: () => ({ where: whereChain }),
+    };
+    return callback({ select: () => ({ from: () => fromChain }) } as any);
+  }) {
   const [{ errorHandler }, { issueRoutes }] = await loadAppModules();
   const app = express();
   app.use(express.json());
